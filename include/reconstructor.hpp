@@ -1,7 +1,9 @@
 #pragma once
 
 #include <stb_image.h>
-#include <stb_image_resize2.h>
+#include <stb_image_write.h>
+
+#define STB_IMAGE_WRITE_IMPLEMENTATION
 
 #include <glad/glad.h>
 #include <glm/glm.hpp>
@@ -18,6 +20,8 @@
 #include <future>
 
 #include "vbo.h"
+#include "shader.h"
+#include "embedded_files.h"
 
 struct CameraView {
     glm::mat4 view_proj;
@@ -30,14 +34,37 @@ struct CameraViewSetup {
     float elevation_deg;
 };
 
-struct ViewResult {
-    float loss = 0.0f;
-    std::vector<glm::vec3> grad_pos;
-    std::vector<glm::vec3> grad_color;
+struct alignas(16) GPUVertex {
+    glm::vec4 position;
+    glm::vec4 normal;
+    glm::vec4 color;
+};
+
+struct alignas(16) GPUGradient {
+    glm::ivec4 d_pos;
+    glm::ivec4 d_color;
+};
+
+struct alignas(16) AdamMoments {
+    glm::vec4 m_pos;
+    glm::vec4 v_pos;
+    glm::vec4 m_color;
+    glm::vec4 v_color;
 };
 
 class Reconstructor {
     public:
+        ~Reconstructor () {
+            DestroyMeshBuffers();
+            DestroyOptimizerResources();
+
+            for (GLuint slot = 0; slot < 6; ++slot) {
+                glBindBufferBase(GL_SHADER_STORAGE_BUFFER, slot, 0);
+            }
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+            glActiveTexture(GL_TEXTURE0);
+        }
+
         static void GenerateIcosphere (int subdivisions, float radius, std::vector<ObjVertex>& out_positions, std::vector<GLuint>& out_indices) {
             const float t = (1.0f + std::sqrt(5.0f)) / 2.0f;
 
@@ -99,36 +126,41 @@ class Reconstructor {
 
             out_indices.clear();
             out_indices.reserve(faces.size() * 3);
-            for (const glm::vec3& f : faces) {
+            for (const glm::uvec3& f : faces) {
                 out_indices.push_back(f.x);
                 out_indices.push_back(f.y);
                 out_indices.push_back(f.z);
             }
         }
 
-        static glm::mat4 GenerateViewProj (
+        static glm::mat4 GenerateViewProj(
             float azimuth_deg,
-            float elevation_deg = 0.0f,
+            float elevation_deg,
+            float distance = 2.7f,
             float fov_deg = 60.0f,
-            float aspect = 4.0f / 3.0f
+            float aspect = 0.75f,
+            bool zoom_center_third = true
         ) {
             float azimuth_rad = glm::radians(azimuth_deg);
             float elevation_rad = glm::radians(elevation_deg);
 
             glm::vec3 eye(
-                2.7f * std::cos(elevation_rad) * std::sin(azimuth_rad),
-                2.7f * std::sin(elevation_rad),
-                2.7f * std::cos(elevation_rad) * std::cos(azimuth_rad)
+                distance * std::cos(elevation_rad) * std::sin(azimuth_rad),
+                distance * std::sin(elevation_rad),
+                distance * std::cos(elevation_rad) * std::cos(azimuth_rad)
             );
 
             glm::vec3 world_up = (std::abs(elevation_deg) > 85.0f)
-                ? glm::vec3(0.0f, 0.0f, -1.0f) : glm::vec3(0.0f, 1.0f, 0.0f);
+                ? glm::vec3(0.0f, 0.0f, -1.0f)
+                : glm::vec3(0.0f, 1.0f, 0.0f);
 
             glm::mat4 view = glm::lookAt(eye, glm::vec3(0.0f), world_up);
             glm::mat4 proj = glm::perspective(glm::radians(fov_deg), aspect, 0.1f, 100.0f);
 
-            proj[0][0] *= 3.0f;
-            proj[1][1] *= 3.0f;
+            if (zoom_center_third) {
+                proj[0][0] *= 1.5f;
+                proj[1][1] *= 1.5f;
+            }
 
             return proj * view;
         }
@@ -137,8 +169,8 @@ class Reconstructor {
             const char* filepath,
             int target_w,
             int target_h,
-            float color_tol = 0.275f,
-            float brightness_weight = 0.2f
+            bool is_top_view = false,
+            float bg_rejection_threshold = 0.065f
         ) {
             int original_w = 0, original_h = 0, channels = 0;
             unsigned char* raw_img = stbi_load(
@@ -153,106 +185,169 @@ class Reconstructor {
                 throw std::runtime_error("Failed to load image: " + std::string(filepath));
             }
 
-            const float inv_255  = 1.0f / 255.0f;
-            std::vector<glm::vec4> img(original_w * original_h);
-            for (size_t i = 0; i < original_w * original_h; ++i) {
-                img[i] = glm::vec4(
-                    raw_img[i * 4 + 0] * inv_255,
-                    raw_img[i * 4 + 1] * inv_255,
-                    raw_img[i * 4 + 2] * inv_255,
-                    0.0f
-                );
+            const int work_w = 384;
+            const int work_h = std::max(1, (original_h * work_w) / std::max(1, original_w));
+            const float inv_255 = 1.0f / 255.0f;
+
+            std::vector<glm::vec4> img(work_w * work_h);
+            for (int y = 0; y < work_h; ++y) {
+                int src_y = (y * original_h) / work_h;
+                for (int x = 0; x < work_w; ++x) {
+                    int src_x = (x * original_w) / work_w;
+                    size_t src_idx = (src_y * original_w + src_x) * 4;
+                    img[y * work_w + x] = glm::vec4(
+                        raw_img[src_idx + 0] * inv_255,
+                        raw_img[src_idx + 1] * inv_255,
+                        raw_img[src_idx + 2] * inv_255,
+                        0.0f
+                    );
+                }
             }
             stbi_image_free(raw_img);
 
-            int x_min = original_w / 6;
-            int x_max = original_w * 5 / 6;
-            int y_min = original_h / 6;
-            int y_max = original_h * 5 / 6;
+            int x_min = work_w / 6;
+            int x_max = work_w * 5 / 6;
+            int y_min = work_h / 6;
+            int y_max = work_h * 5 / 6;
 
-            std::vector<glm::vec3> border_samples;
-            int step_x = std::max(1, (x_max - x_min) / 8);
-            int step_y = std::max(1, (y_max - y_min) / 8);
+            int margin_x = std::max(2, (x_max - x_min) / 3);
+            int margin_y = std::max(2, (y_max - y_min) / 3);
+            const float thresh_sq = bg_rejection_threshold * bg_rejection_threshold;
 
-            for (int x = x_min; x <= x_max; x += step_x) {
-                border_samples.push_back(glm::vec3(img[y_min * original_w + x]));
-                border_samples.push_back(glm::vec3(img[y_max * original_w + x]));
-            }
+            if (!is_top_view) {
+                int inner_x0 = x_min + margin_x;
+                int inner_x1 = x_max - margin_x;
 
-            for (int y = y_min; y <= y_max; y += step_y) {
-                border_samples.push_back(glm::vec3(img[y * original_w + x_min]));
-                border_samples.push_back(glm::vec3(img[y * original_w + x_max]));
-            }
+                for (int y = y_min; y <= y_max; ++y) {
+                    std::vector<glm::vec3> row_bg;
+                    for (int dy = -1; dy <= 1; ++dy) {
+                        int sy = std::clamp(y + dy, y_min, y_max);
+                        for (int x = x_min; x < inner_x0; x += 2) {
+                            row_bg.push_back(glm::vec3(img[sy * work_w + x]));
+                        }
+                        for (int x = inner_x1 + 1; x <= x_max; x += 2) {
+                            row_bg.push_back(glm::vec3(img[sy * work_w + x]));
+                        }
+                    }
 
-            std::vector<uint8_t> visited(original_w * original_h, 0);
-            std::vector<int> queue;
-            queue.reserve((x_max - x_min + 1) * (y_max - y_min + 1));
-
-            auto try_push = [&](int x, int y){
-                if (x < x_min || x > x_max || y < y_min || y > y_max) return;
-
-                int idx = y * original_w + x;
-                if (visited[idx]) return;
-
-                float min_dist = 1e9f;
-                glm::vec3 pix_rbg = glm::vec3(img[idx]);
-                for (const glm::vec3& sample : border_samples) {
-                    min_dist = std::min(
-                        min_dist,
-                        ShadowInvariantDistance(pix_rbg, sample, brightness_weight)
-                    );
+                    for (int x = inner_x0; x <= inner_x1; ++x) {
+                        glm::vec3 pix_rgb = glm::vec3(img[y * work_w + x]);
+                        float min_dist_sq = 1e9f;
+                        for (const glm::vec3& bg : row_bg) {
+                            glm::vec3 diff = pix_rgb - bg;
+                            float d_sq = glm::dot(diff, diff);
+                            if (d_sq < min_dist_sq) {
+                                min_dist_sq = d_sq;
+                                if (min_dist_sq <= thresh_sq) break;
+                            }
+                        }
+                        if (min_dist_sq > thresh_sq) {
+                            img[y * work_w + x].a = 1.0f;
+                        }
+                    }
+                }
+            } else {
+                std::vector<glm::vec3> top_bg;
+                for (int y = y_min; y <= y_max; y += 3) {
+                    for (int x = x_min; x < x_min + margin_x; x += 3) top_bg.push_back(glm::vec3(img[y * work_w + x]));
+                    for (int x = x_max - margin_x; x <= x_max; x += 3) top_bg.push_back(glm::vec3(img[y * work_w + x]));
+                }
+                for (int x = x_min; x <= x_max; x += 3) {
+                    for (int y = y_min; y < y_min + margin_y; y += 3) top_bg.push_back(glm::vec3(img[y * work_w + x]));
+                    for (int y = y_max - margin_y; y <= y_max; y += 3) top_bg.push_back(glm::vec3(img[y * work_w + x]));
                 }
 
-                if (min_dist <= color_tol) {
-                    visited[idx] = 1;
-                    queue.push_back(idx);
-                }
-            };
-
-            for (int x = x_min; x <= x_max; ++x) {
-                try_push(x, y_min);
-                try_push(x, y_max);
-            }
-
-            for (int y = y_min; y <= y_max; ++y) {
-                try_push(x_min, y);
-                try_push(x_max, y);
-            }
-
-            size_t head = 0;
-            while (head < queue.size()) {
-                int current = queue[head++];
-                int current_x = current % original_w;
-                int current_y = current / original_w;
-
-                try_push(current_x + 1, current_y);
-                try_push(current_x - 1, current_y);
-                try_push(current_x, current_y + 1);
-                try_push(current_x, current_y - 1);
-            }
-
-            for (int y = y_min; y <= y_max; ++y) {
-                for (int x = x_min; x <= x_max; ++x) {
-                    int idx = y * original_w + x;
-                    if (!visited[idx]) {
-                        img[idx].a = 1.0f;
+                for (int y = y_min + margin_y; y <= y_max - margin_y; ++y) {
+                    for (int x = x_min + margin_x; x <= x_max - margin_x; ++x) {
+                        glm::vec3 pix_rgb = glm::vec3(img[y * work_w + x]);
+                        float min_dist_sq = 1e9f;
+                        for (const glm::vec3& bg : top_bg) {
+                            glm::vec3 diff = pix_rgb - bg;
+                            float d_sq = glm::dot(diff, diff);
+                            if (d_sq < min_dist_sq) {
+                                min_dist_sq = d_sq;
+                                if (min_dist_sq <= thresh_sq) break;
+                            }
+                        }
+                        if (min_dist_sq > thresh_sq) {
+                            img[y * work_w + x].a = 1.0f;
+                        }
                     }
                 }
             }
 
-            std::vector<float> smooth_alpha(original_w * original_h, 0.0f);
-            for (int y = std::max(1, y_min - 1); y <= std::min(original_h - 2, y_max + 1); ++y) {
-                for (int x = std::max(1, x_min - 1); x <= std::min(original_w - 2, x_max + 1); ++x) {
+            auto morphPass = [&](bool dilate) {
+                std::vector<float> next_alpha(work_w * work_h, dilate ? 0.0f : 1.0f);
+                for (int y = y_min; y <= y_max; ++y) {
+                    for (int x = x_min; x <= x_max; ++x) {
+                        float extreme = dilate ? 0.0f : 1.0f;
+                        for (int dy = -4; dy <= 4; ++dy) {
+                            for (int dx = -4; dx <= 4; ++dx) {
+                                int ny = std::clamp(y + dy, y_min, y_max);
+                                int nx = std::clamp(x + dx, x_min, x_max);
+                                float val = img[ny * work_w + nx].a;
+                                extreme = dilate ? std::max(extreme, val) : std::min(extreme, val);
+                            }
+                        }
+                        next_alpha[y * work_w + x] = extreme;
+                    }
+                }
+                for (int y = y_min; y <= y_max; ++y) {
+                    for (int x = x_min; x <= x_max; ++x) {
+                        img[y * work_w + x].a = next_alpha[y * work_w + x];
+                    }
+                }
+            };
+            morphPass(true);
+            morphPass(false); 
+
+            std::vector<uint8_t> reachable_bg(work_w * work_h, 0);
+            std::vector<int> q;
+            for (int x = x_min; x <= x_max; ++x) {
+                if (img[y_min * work_w + x].a < 0.5f) { reachable_bg[y_min * work_w + x] = 1; q.push_back(y_min * work_w + x); }
+                if (img[y_max * work_w + x].a < 0.5f) { reachable_bg[y_max * work_w + x] = 1; q.push_back(y_max * work_w + x); }
+            }
+            for (int y = y_min; y <= y_max; ++y) {
+                if (img[y * work_w + x_min].a < 0.5f) { reachable_bg[y * work_w + x_min] = 1; q.push_back(y * work_w + x_min); }
+                if (img[y * work_w + x_max].a < 0.5f) { reachable_bg[y * work_w + x_max] = 1; q.push_back(y * work_w + x_max); }
+            }
+            size_t head = 0;
+            while (head < q.size()) {
+                int cur = q[head++];
+                int cx = cur % work_w, cy = cur / work_w;
+                const int dx4[4] = {1, -1, 0, 0}, dy4[4] = {0, 0, 1, -1};
+                for (int d = 0; d < 4; ++d) {
+                    int nx = cx + dx4[d], ny = cy + dy4[d];
+                    if (nx >= x_min && nx <= x_max && ny >= y_min && ny <= y_max) {
+                        int nidx = ny * work_w + nx;
+                        if (!reachable_bg[nidx] && img[nidx].a < 0.5f) {
+                            reachable_bg[nidx] = 1;
+                            q.push_back(nidx);
+                        }
+                    }
+                }
+            }
+            for (int y = y_min; y <= y_max; ++y) {
+                for (int x = x_min; x <= x_max; ++x) {
+                    if (!reachable_bg[y * work_w + x]) {
+                        img[y * work_w + x].a = 1.0f;
+                    }
+                }
+            }
+
+            std::vector<float> smooth_alpha(work_w * work_h, 0.0f);
+            for (int y = std::max(1, y_min - 1); y <= std::min(work_h - 2, y_max + 1); ++y) {
+                for (int x = std::max(1, x_min - 1); x <= std::min(work_w - 2, x_max + 1); ++x) {
                     float sum = 0.0f;
                     for (int dy = -1; dy <= 1; ++dy) {
                         for (int dx = -1; dx <= 1; ++dx) {
-                            sum += img[(y + dy) * original_w + (x + dx)].a;
+                            sum += img[(y + dy) * work_w + (x + dx)].a;
                         }
                     }
-                    smooth_alpha[y * original_w + x] = sum / 9.0f;
+                    smooth_alpha[y * work_w + x] = sum / 9.0f;
                 }
             }
-            for (int i = 0; i < original_w * original_h; ++i) {
+            for (int i = 0; i < work_w * work_h; ++i) {
                 img[i].a = smooth_alpha[i];
             }
 
@@ -261,23 +356,43 @@ class Reconstructor {
             int src_w = std::max(1, x_max - x_min);
             int src_h = std::max(1, y_max - y_min);
 
+            float sum_x = 0.0f, sum_y = 0.0f, sum_w = 0.0f;
+            for (int y = y_min; y <= y_max; ++y) {
+                for (int x = x_min; x <= x_max; ++x) {
+                    float a = img[y * work_w + x].a;
+                    if (a > 0.5f) {
+                        sum_x += x * a;
+                        sum_y += y * a;
+                        sum_w += a;
+                    }
+                }
+            }
+            if (sum_w > 10.0f) {
+                float center_x = sum_x / sum_w;
+                float center_y = sum_y / sum_w;
+                float box_center_x = 0.5f * (x_min + x_max);
+                float box_center_y = 0.5f * (y_min + y_max);
+                src_x0 += static_cast<int>(std::round(center_x - box_center_x));
+                src_y0 += static_cast<int>(std::round(center_y - box_center_y));
+            }
+
             std::vector<glm::vec4> out_rgba(target_w * target_h);
             for (int y = 0; y < target_h; ++y) {
                 float v = src_y0 + ((static_cast<float>(target_h - 1 - y) + 0.5f) / target_h) * src_h - 0.5f;
-                int y0 = std::clamp(static_cast<int>(std::floor(v)), 0, original_h - 1);
-                int y1 = std::min(y0 + 1, original_h - 1);
+                int y0 = std::clamp(static_cast<int>(std::floor(v)), 0, work_h - 1);
+                int y1 = std::min(y0 + 1, work_h - 1);
                 float fy = std::clamp(v - y0, 0.0f, 1.0f);
 
                 for (int x = 0; x < target_w; ++x) {
                     float u = src_x0 + ((static_cast<float>(x) + 0.5f) / target_w) * src_w - 0.5f;
-                    int x0 = std::clamp(static_cast<int>(std::floor(u)), 0, original_w - 1);
-                    int x1 = std::min(x0 + 1, original_w - 1);
+                    int x0 = std::clamp(static_cast<int>(std::floor(u)), 0, work_w - 1);
+                    int x1 = std::min(x0 + 1, work_w - 1);
                     float fx = std::clamp(u - x0, 0.0f, 1.0f);
 
-                    glm::vec4 c00 = img[y0 * original_w + x0];
-                    glm::vec4 c10 = img[y0 * original_w + x1];
-                    glm::vec4 c01 = img[y1 * original_w + x0];
-                    glm::vec4 c11 = img[y1 * original_w + x1];
+                    glm::vec4 c00 = img[y0 * work_w + x0];
+                    glm::vec4 c10 = img[y0 * work_w + x1];
+                    glm::vec4 c01 = img[y1 * work_w + x0];
+                    glm::vec4 c11 = img[y1 * work_w + x1];
 
                     glm::vec4 c = glm::mix(glm::mix(c00, c10, fx), glm::mix(c01, c11, fx), fy);
                     out_rgba[y * target_w + x] = glm::vec4(c.r * c.a, c.g * c.a, c.b * c.a, c.a);
@@ -292,425 +407,394 @@ class Reconstructor {
             std::cout << filepath << " foreground coverage: "
                       << (100.0f * fg_pixels / (target_w * target_h)) << "%\n";
 
+            static char count = 'a';
+
+            std::ofstream ppm((std::string("debug_mask") + count++ + std::string(".ppm")), std::ios::binary);
+            ppm << "P5\n" << target_w << " " << target_h << "\n255\n";
+            for (int y = target_h - 1; y >= 0; --y) { // Flip back right-side-up for viewing
+                for (int x = 0; x < target_w; ++x) {
+                    unsigned char val = static_cast<unsigned char>(std::clamp(out_rgba[y * target_w + x].a, 0.0f, 1.0f) * 255.0f);
+                    ppm.put(val);
+                }
+            }
+
             return out_rgba;
         }
 
+       static std::vector<glm::vec4> LoadTransparentPNG(
+            const char* filepath,
+            int target_w,
+            int target_h
+        ) {
+            int orig_w = 0, orig_h = 0, channels = 0;
+            unsigned char* raw = stbi_load(filepath, &orig_w, &orig_h, &channels, STBI_rgb_alpha);
+            if (!raw) {
+                throw std::runtime_error("Failed to load PNG: " + std::string(filepath));
+            }
+
+            const float inv_255 = 1.0f / 255.0f;
+            std::vector<glm::vec4> out_rgba(target_w * target_h);
+
+            for (int y = 0; y < target_h; ++y) {
+                // Flip Y so OpenGL bottom-left (0,0) matches image top-left
+                int src_y = ((target_h - 1 - y) * orig_h) / target_h;
+                for (int x = 0; x < target_w; ++x) {
+                    int src_x = (x * orig_w) / target_w;
+                    size_t idx = (src_y * orig_w + src_x) * 4;
+
+                    float r = raw[idx + 0] * inv_255;
+                    float g = raw[idx + 1] * inv_255;
+                    float b = raw[idx + 2] * inv_255;
+                    float a = raw[idx + 3] * inv_255; // Exact alpha channel from PNG
+
+                    out_rgba[y * target_w + x] = glm::vec4(r * a, g * a, b * a, a);
+                }
+            }
+
+            stbi_image_free(raw);
+            return out_rgba;
+        }
+       
         void Optimize (
             std::vector<ObjVertex>& vertices,
             const std::vector<GLuint>& indices,
             const std::vector<CameraView>& views,
             int image_width,
             int image_height,
-            int iterations = 800,
-            float lr_position = 0.0005f,
+            int iterations = 1500,
+            float lr_position = 0.003f,
             float lr_color = 0.015f,
-            float edge_weight = 0.002f,
-            float convergence_tol = 1e-6f
+            float smooth_strength = 0.10f
         ) {
             if (vertices.empty() || indices.empty() || views.empty()) {
                 throw std::invalid_argument("Reconstructor::Optimize received empty buffers or views.");
             }
-
-            Init(vertices.size(), image_width, image_height);
-
-            float prev_loss = 1e9f;
-
-            for (int iter = 0; iter < iterations; ++iter) {
-                float progress = static_cast<float>(iter) / static_cast<float>(std::max(1, iterations - 1));
-
-                float sigma = glm::mix(3.0e-3f, 3.5e-4f, progress);
-
-                float lr_scale = std::max(0.1f, 0.5f * (1.0f + std::cos(3.14159265f * progress)));
-
-                float loss = Step(
-                    vertices,
-                    indices,
-                    views,
-                    sigma, 
-                    lr_position * lr_scale,
-                    lr_color * lr_scale,
-                    edge_weight
-                );
-
-                if (iter > iterations / 2 && std::abs(prev_loss - loss) < convergence_tol) break;
-
-                prev_loss = loss;
-
-                std::cout << "Progress: " << progress << "\n";
+            if (views.size() > 16) {
+                throw std::invalid_argument("Reconstructor::Optimize can only handle 16 views or less per batch");
             }
 
-            ComputeVertexNormals(vertices, indices);
-            ClearState();
+            DestroyMeshBuffers();
+            DestroyOptimizerResources();
+
+            const int vertex_count = static_cast<int>(vertices.size());
+            const int face_count = static_cast<int>(indices.size() / 3);
+            const int view_count = static_cast<int>(views.size());
+            const int index_count = static_cast<int>(indices.size());
+
+            sort_size = 1;
+            while (sort_size < static_cast<uint32_t>(face_count)) sort_size <<= 1;
+
+            std::vector<GPUVertex> gpu_vertices(vertex_count);
+            for (size_t i = 0; i < vertex_count; ++i) {
+                gpu_vertices[i].position = glm::vec4(vertices[i].position, 1.0f);
+                gpu_vertices[i].normal = glm::vec4(vertices[i].normal, 0.0f);
+                gpu_vertices[i].color = glm::vec4(0.5f, 0.5f, 0.5f, 1.0f);
+            }
+
+            sort_init_program_ = Shader::CreateComputeShaderProgram("sort_init.comp", sortInitComp);
+            sort_step_program_ = Shader::CreateComputeShaderProgram("sort_step.comp", sortStepComp);
+            raster_program_ = Shader::CreateComputeShaderProgram("raster_grad.comp", rasterGradComp);
+            smoothing_program_ = Shader::CreateComputeShaderProgram("smoothing.comp", smoothingComp);
+            adam_step_program_ = Shader::CreateComputeShaderProgram("adam_step.comp", adamStepComp);
+            normals_program_ = Shader::CreateComputeShaderProgram("normals.comp", normalsComp);
+
+            if (!glIsProgram(sort_init_program_) || !glIsProgram(sort_step_program_) || !glIsProgram(raster_program_) || !glIsProgram(smoothing_program_) || !glIsProgram(adam_step_program_) || !glIsProgram(normals_program_)) {
+                throw std::runtime_error("One or more compute shader programs failed to compile/link!");
+            }
+
+            glGenTextures(1, &target_tex_array_);
+            glBindTexture(GL_TEXTURE_2D_ARRAY, target_tex_array_);
+            glTexStorage3D(GL_TEXTURE_2D_ARRAY, 1, GL_RGBA32F, image_width, image_height, view_count);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+            glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+
+            for (size_t view = 0; view < view_count; ++view) {
+                if (views[view].target_rgba.size() != static_cast<size_t>(image_width * image_height)) {
+                    throw std::runtime_error("CameraView target_rgba does not equal image_width * image_height");
+                }
+
+                glTexSubImage3D(
+                    GL_TEXTURE_2D_ARRAY, 0, 0, 0, view,
+                    image_width, image_height, 1,
+                    GL_RGBA, GL_FLOAT, views[view].target_rgba.data()
+                );
+            }
+
+            glGenBuffers(1, &vertex_buffer_id_);
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, vertex_buffer_id_);
+            glBufferData(GL_SHADER_STORAGE_BUFFER, gpu_vertices.size() * sizeof(GPUVertex), gpu_vertices.data(), GL_DYNAMIC_DRAW);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, vertex_buffer_id_);
+
+            glGenBuffers(1, &index_buffer_id_);
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, index_buffer_id_);
+            glBufferData(GL_SHADER_STORAGE_BUFFER, indices.size() * sizeof(GLuint), indices.data(), GL_DYNAMIC_DRAW);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, index_buffer_id_);
+
+            std::vector<GPUGradient> zeroGrads(vertex_count);
+            glGenBuffers(1, &grad_buffer_id_);
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, grad_buffer_id_);
+            glBufferData(GL_SHADER_STORAGE_BUFFER, zeroGrads.size() * sizeof(GPUGradient), zeroGrads.data(), GL_DYNAMIC_DRAW);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, grad_buffer_id_);
+
+            std::vector<AdamMoments> zeroMoments(vertex_count);
+            glGenBuffers(1, &adam_buffer_id_);
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, adam_buffer_id_);
+            glBufferData(GL_SHADER_STORAGE_BUFFER, zeroMoments.size() * sizeof(AdamMoments), zeroMoments.data(), GL_DYNAMIC_DRAW);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, adam_buffer_id_);
+
+            glGenBuffers(1, &sorted_faces_buffer_id_);
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, sorted_faces_buffer_id_);
+            glBufferData(GL_SHADER_STORAGE_BUFFER, static_cast<size_t>(view_count) * sort_size * sizeof(GLuint), nullptr, GL_DYNAMIC_COPY);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, sorted_faces_buffer_id_);
+
+            glGenBuffers(1, &sorted_depths_buffer_id_);
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, sorted_depths_buffer_id_);
+            glBufferData(GL_SHADER_STORAGE_BUFFER, static_cast<size_t>(view_count) * sort_size * sizeof(float), nullptr, GL_DYNAMIC_COPY);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, sorted_depths_buffer_id_);
+
+            glGenBuffers(1, &smoothing_temp_buffer_id_);
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, smoothing_temp_buffer_id_);
+            glBufferData(GL_SHADER_STORAGE_BUFFER, gpu_vertices.size() * sizeof(GPUVertex), gpu_vertices.data(), GL_DYNAMIC_COPY);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, smoothing_temp_buffer_id_);
+
+            std::vector<glm::mat4> view_proj_array(view_count);
+            for (size_t view = 0; view < view_count; ++view) {
+                view_proj_array[view] = views[view].view_proj;
+            }
+
+            glUseProgram(sort_init_program_);
+            glUniformMatrix4fv(glGetUniformLocation(sort_init_program_, "uViewProj"), view_count, GL_FALSE, glm::value_ptr(view_proj_array[0]));
+            glUniform1i(glGetUniformLocation(sort_init_program_, "uNumFaces"), face_count);
+            glUniform1i(glGetUniformLocation(sort_init_program_, "uSortSize"), sort_size);
+
+            glUseProgram(sort_step_program_);
+            glUniform1ui(glGetUniformLocation(sort_step_program_, "uSortSize"), static_cast<GLuint>(sort_size));
+            GLint stage_k_loc = glGetUniformLocation(sort_step_program_, "uStageK");
+            GLint step_j_loc = glGetUniformLocation(sort_step_program_, "uStepJ");
+
+            glUseProgram(raster_program_);
+            glUniform1i(glGetUniformLocation(raster_program_, "uTargetViews"), 0);
+            glUniformMatrix4fv(glGetUniformLocation(raster_program_, "uViewProj"), view_count, GL_FALSE, glm::value_ptr(view_proj_array[0]));
+            glUniform1i(glGetUniformLocation(raster_program_, "uNumFaces"), face_count);
+            glUniform1i(glGetUniformLocation(raster_program_, "uWidth"), image_width);
+            glUniform1i(glGetUniformLocation(raster_program_, "uHeight"), image_height);
+            GLint sigma_loc = glGetUniformLocation(raster_program_, "uSigma");
+            glUniform1i(glGetUniformLocation(raster_program_, "uSortSize"), sort_size);
+
+            glUseProgram(smoothing_program_);
+            glUniform1i(glGetUniformLocation(smoothing_program_, "uNumVerts"), vertex_count);
+            glUniform1i(glGetUniformLocation(smoothing_program_, "uNumFaces"), face_count);
+            GLint weight_loc = glGetUniformLocation(smoothing_program_, "uStrength");
+
+            glUseProgram(adam_step_program_);
+            glUniform1i(glGetUniformLocation(adam_step_program_, "uNumVerts"), vertex_count);
+            glUniform1f(glGetUniformLocation(adam_step_program_, "uInvViews"), 1.0f / static_cast<float>(view_count));
+            GLint lr_pos_loc = glGetUniformLocation(adam_step_program_, "uLrPos");
+            GLint lr_color_loc = glGetUniformLocation(adam_step_program_, "uLrColor");
+            GLint bc1_loc = glGetUniformLocation(adam_step_program_, "uBc1");
+            GLint bc2_loc = glGetUniformLocation(adam_step_program_, "uBc2");
+
+            glUseProgram(normals_program_);
+            glUniform1i(glGetUniformLocation(normals_program_, "uNumVerts"), vertex_count);
+            glUniform1i(glGetUniformLocation(normals_program_, "uNumFaces"), face_count);
+
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D_ARRAY, target_tex_array_);
+
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, vertex_buffer_id_);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 1, index_buffer_id_);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 2, grad_buffer_id_);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 3, adam_buffer_id_);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 4, sorted_faces_buffer_id_);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 5, sorted_depths_buffer_id_);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 6, smoothing_temp_buffer_id_);
+
+            const GLuint groups_x = static_cast<GLuint>((image_width + 15) / 16);
+            const GLuint groups_y = static_cast<GLuint>((image_height + 15) / 16);
+            const GLuint vertex_groups = static_cast<GLuint>((vertex_count + 63) / 64);
+            const GLuint init_groups = (sort_size + 255u) / 256u;
+            const GLuint step_groups = ((sort_size >> 1u) + 255u) / 256u;
+
+            float sigma_start = 0.065f;
+            float sigma_end = 0.004f;
+
+            for (int iter = 0; iter < iterations; ++iter) {
+                float sigma;
+                float progress = static_cast<float>(iter) / static_cast<float>(std::max(1, iterations - 1));
+                float lr_scale = std::max(0.1f, 0.5f * (1.0f + std::cos(3.14159265f * progress)));
+
+                if (progress < 0.3f) {
+                    sigma = sigma_start;
+                } else {
+                    float t = (progress - 0.3f) / 0.7f;
+                    float cosine_t = 0.5f * (1.0f - std::cos(3.14159265 * t));
+                    sigma = glm::mix(sigma_start, sigma_end, cosine_t);
+                }
+
+                glUseProgram(sort_init_program_);
+                glDispatchCompute(init_groups, 1, static_cast<GLuint>(view_count));
+                glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+                glUseProgram(sort_step_program_);
+                for (uint32_t k = 2; k <= sort_size; k <<= 1) {
+                    glUniform1ui(stage_k_loc, k);
+                    for (uint32_t j = k >> 1; j > 0; j >>= 1) {
+                        glUniform1ui(step_j_loc, j);
+                        glDispatchCompute(step_groups, 1, static_cast<GLuint>(view_count));
+                        glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+                    }
+                }
+
+                glUseProgram(raster_program_);
+                glUniform1f(sigma_loc, sigma);
+                glDispatchCompute(groups_x, groups_y, static_cast<GLuint>(view_count));
+                glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+                if (iter == 0) {
+                    glFinish();
+                    std::vector<GPUGradient> debug_grads(vertex_count);
+                    glBindBuffer(GL_SHADER_STORAGE_BUFFER, grad_buffer_id_);
+                    glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, debug_grads.size() * sizeof(GPUGradient), debug_grads.data());
+                    
+                    int non_zero = 0;
+                    glm::ivec3 max_g(0);
+                    for (const auto& g : debug_grads) {
+                        if (g.d_pos.x != 0 || g.d_pos.y != 0 || g.d_pos.z != 0) non_zero++;
+                        max_g = glm::max(max_g, glm::abs(glm::ivec3(g.d_pos)));
+                    }
+                    std::cout << "\n[DEBUG iter 0] non_zero_grads: " << non_zero << "/" << vertex_count
+                            << " | max_abs_grad: (" << max_g.x << ", " << max_g.y << ", " << max_g.z << ")\n";
+                }
+
+                glUseProgram(adam_step_program_);
+                glUniform1f(lr_pos_loc, lr_position * lr_scale);
+                glUniform1f(lr_color_loc, lr_color * lr_scale);
+                glUniform1f(bc1_loc, 1.0f - std::pow(0.9f, iter + 1));
+                glUniform1f(bc2_loc, 1.0f - std::pow(0.999f, iter+1));
+                glDispatchCompute(vertex_groups, 1, 1);
+                glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+                glUseProgram(normals_program_);
+                glDispatchCompute(vertex_groups, 1, 1);
+                glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+                
+                glUseProgram(smoothing_program_);    
+                glUniform1f(weight_loc, smooth_strength * lr_scale);
+
+                for (size_t i = 0; i < 1; ++i) {
+                    glBindBuffer(GL_COPY_READ_BUFFER, vertex_buffer_id_);
+                    glBindBuffer(GL_COPY_WRITE_BUFFER, smoothing_temp_buffer_id_);
+                    glCopyBufferSubData(GL_COPY_READ_BUFFER, GL_COPY_WRITE_BUFFER, 0, 0, vertex_count * sizeof(GPUVertex));
+                    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+
+                    glDispatchCompute(vertex_groups, 1, 1);
+                    glMemoryBarrier(GL_SHADER_STORAGE_BARRIER_BIT);
+                }
+                if (iter % 75 == 0) {
+                    glfwPollEvents();
+                    std::cout << "\r\033" << "Progress: " << progress * 100 << "%" << std::flush;
+                    
+                    glFinish();
+                }
+            }
+
+            glUseProgram(normals_program_);
+            glDispatchCompute(vertex_groups, 1, 1);
+            glMemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT);
+
+            glFinish();
+
+            std::cout << "\r\033" << "Progress: 100%" << "\n";
+
+            std::vector<GPUVertex> out_vertices(vertex_count);
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, vertex_buffer_id_);
+            glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, out_vertices.size() * sizeof(GPUVertex), out_vertices.data());
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+
+            std::vector<GLuint> out_indices(index_count);
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, index_buffer_id_);
+            glGetBufferSubData(GL_SHADER_STORAGE_BUFFER, 0, out_indices.size() * sizeof(GLuint), out_indices.data());
+            glBindBuffer(GL_SHADER_STORAGE_BUFFER, 0);
+
+            for (size_t i = 0; i < out_vertices.size(); ++i) {
+                vertices[i].position = glm::vec3(out_vertices[i].position);
+                vertices[i].normal = glm::vec3(out_vertices[i].normal);
+            }
+
+            DestroyOptimizerResources();
+            DestroyMeshBuffers();
 
             std::cout << "Finished Generating" << std::endl;
         }
 
     private: 
-        int width_ = 128;
-        int height_ = 128;
-        int step_count_ = 0;
 
-        std::vector<glm::vec3> m_pos_, v_pos_;
-        std::vector<glm::vec3> m_color_, v_color_;
-        std::vector<glm::vec3> colors_;
+        GLuint raster_program_ = 0;
+        GLuint smoothing_program_ = 0;
+        GLuint adam_step_program_ = 0;
+        GLuint normals_program_ = 0;
+        GLuint sort_init_program_ = 0;
+        GLuint sort_step_program_ = 0;
 
-        void Init(size_t num_vertices, int img_width, int img_height) {
-            width_ = img_width;
-            height_ = img_height;
-            step_count_ = 0;
+        GLuint target_tex_array_ = 0;
+        GLuint vertex_buffer_id_ = 0;
+        GLuint smoothing_temp_buffer_id_ = 0;
+        GLuint index_buffer_id_ = 0;
+        GLuint grad_buffer_id_ = 0;
+        GLuint adam_buffer_id_ = 0;
+        GLuint sorted_faces_buffer_id_ = 0;
+        GLuint sorted_depths_buffer_id_ = 0;
 
-            colors_.assign(num_vertices, glm::vec3(0.5f));
-            m_pos_.assign(num_vertices, glm::vec3(0.0f));
-            v_pos_.assign(num_vertices, glm::vec3(0.0f));
-            m_color_.assign(num_vertices, glm::vec3(0.0f));
-            v_color_.assign(num_vertices, glm::vec3(0.0f));
+        uint32_t sort_size = 1;
+
+        void DestroyMeshBuffers() {
+            if (vertex_buffer_id_) glDeleteBuffers(1, &vertex_buffer_id_);
+            if (index_buffer_id_) glDeleteBuffers(1, &index_buffer_id_);
+            if (smoothing_temp_buffer_id_) glDeleteBuffers(1, &smoothing_temp_buffer_id_);
         }
 
-        static inline float EdgeCross (const glm::vec2& a, const glm::vec2& b, const glm::vec2& p) {
-            return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
-        }
+        void DestroyOptimizerResources() {
+            glUseProgram(0);
 
-        static inline float Sigmoid (float x) {
-            return 1.0f / (1.0f + std::exp(-std::clamp(x, -20.0f, 20.0f)));
-        }
-
-        float ComputeViewGradients (
-            const std::vector<ObjVertex>& vertices,
-            const std::vector<GLuint>& indices,
-            const CameraView& view,
-            std::vector<glm::vec3>& grad_position,
-            std::vector<glm::vec3>& grad_colors,
-            float sigma
-        ) const {
-            const size_t num_positions = vertices.size();
-            const size_t num_faces = indices.size() / 3;
-
-            std::vector<glm::vec2> screen_xy(num_positions);
-            std::vector<float> inv_w(num_positions);
-            std::vector<float> depth_z(num_positions);
-
-            for (size_t i = 0; i < num_positions; ++i) {
-                glm::vec4 clip = view.view_proj * glm::vec4(vertices[i].position, 1.0f);
-                inv_w[i] = 1.0f / (clip.w + 1e-6f);
-                glm::vec3 ndc = glm::vec3(clip) * inv_w[i];
-
-                screen_xy[i] = glm::vec2(
-                    (ndc.x * 0.5f + 0.5f) * width_,
-                    (ndc.y * 0.5f + 0.5f) * height_
-                );
-                depth_z[i] = ndc.z;
-            }
-
-            std::vector<size_t> sorted_faces(num_faces);
-            for (size_t i = 0; i < num_faces; ++i) {
-                sorted_faces[i] = i;
-            }
-
-            std::sort(sorted_faces.begin(), sorted_faces.end(), [&](size_t a, size_t b) {
-                float za = depth_z[indices[a * 3 + 0]] +
-                           depth_z[indices[a * 3 + 1]] +
-                           depth_z[indices[a * 3 + 2]];
-
-                float zb = depth_z[indices[b * 3 + 0]] +
-                           depth_z[indices[b * 3 + 1]] +
-                           depth_z[indices[b * 3 + 2]];
-                
-                return za < zb;
-            });
-
-            std::vector<glm::vec4> pred_rgba(width_ * height_, glm::vec4(0.0f));
-            std::vector<float> transmittance(width_ * height_, 1.0f);
-
-            for (size_t face : sorted_faces) {
-                GLuint idx0 = indices[face * 3 + 0];
-                GLuint idx1 = indices[face * 3 + 1];
-                GLuint idx2 = indices[face * 3 + 2];
-
-                glm::vec2 vertex0 = screen_xy[idx0];
-                glm::vec2 vertex1 = screen_xy[idx1];
-                glm::vec2 vertex2 = screen_xy[idx2];
-
-                float area = EdgeCross(vertex0, vertex1, vertex2);
-                if (area <= 1e-5f) continue;
-                float inv_area = 1.0f / area;
-
-                float pad = std::max(3.0f, sigma * width_ * 6.0f);
-                int min_x = std::max(0, static_cast<int>(std::floor(std::min({vertex0.x, vertex1.x, vertex2.x}) - pad)));
-                int max_x = std::min(width_ - 1, static_cast<int>(std::ceil(std::max({vertex0.x, vertex1.x, vertex2.x}) + pad)));
-                int min_y = std::max(0, static_cast<int>(std::floor(std::min({vertex0.y, vertex1.y, vertex2.y}) - pad)));
-                int max_y = std::min(height_ - 1, static_cast<int>(std::ceil(std::max({vertex0.y, vertex1.y, vertex2.y}) + pad)));
-
-                float denom = sigma * width_;
-                for (int y = min_y; y <= max_y; ++y) {
-                    for (int x = min_x; x <= max_x; ++x) {
-                        glm::vec2 p(x + 0.5f, y + 0.5f);
-                        float edge0 = EdgeCross(vertex1, vertex2, p);
-                        float edge1 = EdgeCross(vertex2, vertex0, p);
-                        float edge2 = EdgeCross(vertex0, vertex1, p);
-
-                        float alpha = Sigmoid(edge0 / denom) + Sigmoid(edge1 / denom) + Sigmoid(edge2 / denom);
-                        if (alpha <= 1e-4f) continue;
-
-                        float weight0 = std::clamp(edge0 * inv_area, 0.0f, 1.0f);
-                        float weight1 = std::clamp(edge1 * inv_area, 0.0f, 1.0f);
-                        float weight2 = std::max(0.0f, 1.0f - weight0 - weight1);
-
-                        glm::vec3 tri_rgb = weight0 * colors_[idx0] + weight1 * colors_[idx1] + weight2 * colors_[idx2];
-
-                        int pix = y * width_ + x;
-                        float T = transmittance[pix];
-                        float weight = T * alpha;
-
-                        pred_rgba[pix] += glm::vec4(tri_rgb * weight, weight);
-                        transmittance[pix] = T * (1.0f - alpha);
+            auto safeDeleteProgram = [](GLuint& programID) {
+                if (programID != 0) {
+                    if (glIsProgram(programID)) {
+                        glDeleteProgram(programID);
                     }
+                    programID = 0;
                 }
+            };
+
+            safeDeleteProgram(sort_init_program_);
+            safeDeleteProgram(sort_step_program_);
+            safeDeleteProgram(raster_program_);
+            safeDeleteProgram(smoothing_program_);
+            safeDeleteProgram(adam_step_program_);
+            safeDeleteProgram(normals_program_);
+
+            if (target_tex_array_ != 0) {
+                if (glIsTexture(target_tex_array_)) {
+                    glDeleteTextures(1, &target_tex_array_);
+                }
+                target_tex_array_ = 0;
             }
 
-            float loss = 0.0f;
-            std::vector<glm::vec4> dL_dpix(width_ * height_);
-            const float inv_pixels = 1.0f / float(width_ * height_);
-            for (int i = 0; i < width_ * height_; ++i) {
-                glm::vec4 diff = pred_rgba[i] - view.target_rgba[i];
-                loss += glm::dot(diff, diff);
-                dL_dpix[i] = 2.0f * diff * inv_pixels;
-            }
-
-            std::fill(transmittance.begin(), transmittance.end(), 1.0f);
-
-            for (size_t face : sorted_faces) {
-                GLuint idx0 = indices[face * 3 + 0];
-                GLuint idx1 = indices[face * 3 + 1];
-                GLuint idx2 = indices[face * 3 + 2];
-
-                glm::vec2 vertex0 = screen_xy[idx0];
-                glm::vec2 vertex1 = screen_xy[idx1];
-                glm::vec2 vertex2 = screen_xy[idx2];
-
-                float area = EdgeCross(vertex0, vertex1, vertex2);
-                if (area <= 1e-5f) continue;
-                float inv_area = 1.0f / area;
-
-                float pad = std::max(3.0f, sigma * width_ * 6.0f);
-                int min_x = std::max(0, static_cast<int>(std::floor(std::min({vertex0.x, vertex1.x, vertex2.x}) - pad)));
-                int max_x = std::min(width_ - 1, static_cast<int>(std::ceil(std::max({vertex0.x, vertex1.x, vertex2.x}) + pad)));
-                int min_y = std::max(0, static_cast<int>(std::floor(std::min({vertex0.y, vertex1.y, vertex2.y}) - pad)));
-                int max_y = std::min(height_ - 1, static_cast<int>(std::ceil(std::max({vertex0.y, vertex1.y, vertex2.y}) + pad)));
-
-                float denom = sigma * width_;
-                for (int y = min_y; y <= max_y; ++y) {
-                    for (int x = min_x; x <= max_x; ++x) {
-                        glm::vec2 p(x + 0.5f, y + 0.5f);
-
-                        float edge0 = EdgeCross(vertex1, vertex2, p);
-                        float edge1 = EdgeCross(vertex2, vertex0, p);
-                        float edge2 = EdgeCross(vertex0, vertex1, p);
-
-                        float sigmoid0 = Sigmoid(edge0 / denom);
-                        float sigmoid1 = Sigmoid(edge1 / denom);
-                        float sigmoid2 = Sigmoid(edge2 / denom);
-                        float alpha = sigmoid0 * sigmoid1 * sigmoid2;
-
-                        if (alpha < 1e-4f) continue;
-
-                        float weight0 = std::clamp(edge0 * inv_area, 0.0f, 1.0f);
-                        float weight1 = std::clamp(edge1 * inv_area, 0.0f, 1.0f);
-                        float weight2 = std::max(0.0f, 1.0f - weight0 - weight1);
-
-                        glm::vec3 tri_rgb = weight0 * colors_[idx0] + weight1 * colors_[idx1] + weight2 * colors_[idx2];
-
-                        int pix = y * width_ + x;
-                        float T = transmittance[pix];
-                        float weight = T * alpha;
-
-                        pred_rgba[pix] += glm::vec4(tri_rgb * weight, weight);
-                        transmittance[pix] = T * (1.0f - alpha);
-
-                        glm::vec4 dL_dpix = 2.0f * (pred_rgba[pix] - view.target_rgba[pix]) / float(width_ * height_);
-                        glm::vec3 dL_drgb(dL_dpix.r, dL_dpix.g, dL_dpix.b);
-                        float dL_dalpha = glm::dot(dL_drgb, tri_rgb) * T + dL_dpix.a * T;
-
-                        grad_colors[idx0] += dL_drgb * (weight * weight0);
-                        grad_colors[idx1] += dL_drgb * (weight * weight1);
-                        grad_colors[idx2] += dL_drgb * (weight * weight2);
-
-                        float scale = dL_dalpha / denom;
-                        float ds0 = scale * alpha * (1.0f - sigmoid0);
-                        float ds1 = scale * alpha * (1.0f - sigmoid1);
-                        float ds2 = scale * alpha * (1.0f - sigmoid2);
-
-                        glm::vec2 d_vertex0 = 
-                            ds1 * glm::vec2(p.y - vertex2.y, vertex2.x - p.x) + 
-                            ds2 * glm::vec2(vertex1.y - p.y, p.x - vertex1.x);
-                    
-                        glm::vec2 d_vertex1 = 
-                            ds2 * glm::vec2(p.y - vertex0.y, vertex0.x - p.x) + 
-                            ds0 * glm::vec2(vertex2.y - p.y, p.x - vertex2.x);
-
-                        glm::vec2 d_vertex2 = 
-                            ds0 * glm::vec2(p.y - vertex1.y, vertex1.x - p.x) + 
-                            ds1 * glm::vec2(vertex0.y - p.y, p.x - vertex0.x);
-
-                        auto unproject_grad = [&](GLuint vertex_idx, glm::vec2 g2d) {
-                            glm::vec4 g_ndc(
-                                (g2d.x * 2.0f / static_cast<float>(width_)) * inv_w[vertex_idx],
-                                (g2d.y * 2.0f / static_cast<float>(height_)) * inv_w[vertex_idx],
-                                0.0f,
-                                0.0f
-                            );
-                            grad_position[vertex_idx] += glm::vec3(glm::transpose(view.view_proj) * g_ndc);
-                        };
-                        
-                        unproject_grad(idx0, d_vertex0);
-                        unproject_grad(idx1, d_vertex1);
-                        unproject_grad(idx2, d_vertex2);
+            auto safeDeleteBuffer = [](GLuint& bufferID) {
+                if (bufferID != 0) {
+                    if (glIsBuffer(bufferID)) {
+                        glDeleteBuffers(1, &bufferID);
                     }
+                    bufferID = 0;
                 }
-            }
+            };
 
-            return loss / float(width_ * height_);
-        }
+            safeDeleteBuffer(grad_buffer_id_);
+            safeDeleteBuffer(adam_buffer_id_);
+            safeDeleteBuffer(sorted_faces_buffer_id_);
+            safeDeleteBuffer(sorted_depths_buffer_id_);
 
-        float Step (
-            std::vector<ObjVertex>& vertices,
-            const std::vector<GLuint>& indices,
-            const std::vector<CameraView>& views,
-            float sigma = 1.0e-3f,
-            float lr_pos = 0.005f,
-            float lr_color = 0.015f,
-            float edge_weight = 0.02f
-        ) {
-            if (m_pos_.size() != vertices.size() || colors_.size() != vertices.size()) {
-                Init(vertices.size(), width_, height_);
-            }      
-
-            const size_t num_vertices = vertices.size();
-            std::vector<glm::vec3> total_grad_positions(num_vertices, glm::vec3(0.0f));
-            std::vector<glm::vec3> total_grad_colors(num_vertices, glm::vec3(0.0f));
-            float total_loss = 0.0f;
-
-            std::vector<glm::vec3> local_grad_pos(num_vertices, glm::vec3(0.0f));
-            std::vector<glm::vec3> local_grad_col(num_vertices, glm::vec3(0.0f));
-
-            std::vector<std::future<ViewResult>> futures;
-            futures.reserve(views.size());
-
-            for (size_t v = 0; v < views.size(); ++v) {
-                futures.push_back(std::async(std::launch::async, [&, v]() -> ViewResult {
-                    ViewResult result;
-                    result.grad_pos.assign(num_vertices, glm::vec3(0.0f));
-                    result.grad_color.assign(num_vertices, glm::vec3(0.0f));
-                    result.loss = ComputeViewGradients(
-                        vertices,
-                        indices,
-                        views[v],
-                        result.grad_pos,
-                        result.grad_color,
-                        sigma
-                    );
-                    return result;
-                }));
-            }
-
-            for (auto& future : futures) {
-                ViewResult res = future.get();
-                total_loss += res.loss;
-                for (size_t i = 0; i < num_vertices; ++i) {
-                    total_grad_positions[i] += res.grad_pos[i];
-                    total_grad_colors[i] += res.grad_color[i];
-                }
-            }
-
-            const float inv_views = 1.0f / static_cast<float>(views.size());
-
-            for (size_t i = 0; i < num_vertices; ++i) {
-                total_grad_positions[i] *= inv_views;
-                total_grad_colors[i] *= inv_views;
-            }
-
-            std::vector<glm::vec3> neighbor_sum(num_vertices, glm::vec3(0.0f));
-            std::vector<int> neighbor_count(num_vertices, 0);
-
-            for (size_t i = 0; i + 2 < indices.size(); i += 3) {
-                GLuint idx0 = indices[i + 0];
-                GLuint idx1 = indices[i + 1];
-                GLuint idx2 = indices[i + 2];
-
-                neighbor_sum[idx0] += vertices[idx1].position + vertices[idx2].position;
-                neighbor_count[idx0] += 2;
-
-                neighbor_sum[idx1] += vertices[idx0].position + vertices[idx2].position;
-                neighbor_count[idx1] += 2;
-
-                neighbor_sum[idx2] += vertices[idx0].position + vertices[idx1].position;
-                neighbor_count[idx2] += 2;
-            }
-
-            for (size_t i = 0; i < num_vertices; ++i) {
-                if (neighbor_count[i] > 0) {
-                    glm::vec3 centroid = neighbor_sum[i] / static_cast<float>(neighbor_count[i]);
-                    total_grad_positions[i] += edge_weight * (vertices[i].position - centroid);
-                }
-            }
-
-            step_count_++;
-            const float b1 = 0.9f, b2 = 0.999f, eps = 1e-8f;
-            const float bc1 = 1.0f - std::pow(b1, step_count_);
-            const float bc2 = 1.0f - std::pow(b2, step_count_);
-
-            for (size_t i = 0; i < num_vertices; ++i) {
-                m_pos_[i] = b1 * m_pos_[i] + (1.0f - b1) * total_grad_positions[i];
-                v_pos_[i] = b2 * v_pos_[i] + (1.0f - b2) * (total_grad_positions[i] * total_grad_positions[i]);
-                vertices[i].position -= lr_pos * (m_pos_[i] / bc1) / (glm::sqrt(v_pos_[i] / bc2) + eps);
-
-                m_color_[i] = b1 * m_color_[i] + (1.0f - b1) * total_grad_colors[i];
-                v_color_[i] = b2 * v_color_[i] + (1.0f - b2) * (total_grad_colors[i] * total_grad_colors[i]);
-                colors_[i] -= lr_color * (m_color_[i] / bc1) / (glm::sqrt(v_color_[i] / bc2) + eps);
-                colors_[i] = glm::clamp(colors_[i], 0.0f, 1.0f);
-            }
-
-            return total_loss * inv_views;
-        }
-
-        void ClearState() {
-            m_pos_.clear();
-            m_pos_.shrink_to_fit();
-
-            v_pos_.clear();
-            v_pos_.shrink_to_fit();
-
-            m_color_.clear();
-            m_color_.shrink_to_fit();
-
-            v_color_.clear();
-            v_color_.shrink_to_fit();
-
-            step_count_ = 0;
-        }
-
-        static void ComputeVertexNormals (std::vector<ObjVertex>& vertices, const std::vector<GLuint>& indices) {
-            for (ObjVertex& vertex : vertices) {
-                vertex.normal = glm::vec3(0.0f);
-            }
-
-            for (size_t t = 0; t + 2 < indices.size(); t += 3) {
-                GLuint idx0 = indices[t + 0];
-                GLuint idx1 = indices[t + 1];
-                GLuint idx2 = indices[t + 2];
-
-                glm::vec3 edge1 = vertices[idx1].position - vertices[idx0].position;
-                glm::vec3 edge2 = vertices[idx2].position - vertices[idx0].position;
-                glm::vec3 face_normal = glm::cross(edge1, edge2);
-
-                vertices[idx0].normal += face_normal;
-                vertices[idx1].normal += face_normal;
-                vertices[idx2].normal += face_normal;
-            }
-
-            for (ObjVertex& vertex : vertices) {
-                float len = glm::length(vertex.normal);
-                vertex.normal = (len > 1e-8f) ? (vertex.normal / len) : glm::vec3(0.0f, 1.0f, 0.0f);
-            }
+            glActiveTexture(GL_TEXTURE0);
+            glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
         }
 
         static inline float ShadowInvariantDistance (const glm::vec3& rgb, const glm::vec3& bg_rgb, float brightness_weight) {

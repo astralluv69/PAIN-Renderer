@@ -1,6 +1,3 @@
-#define STB_IMAGE_IMPLEMENTATION
-#define STB_IMAGE_RESIZE_IMPLEMENTATION
-
 #include "obj_mesh.h"
 
 ObjMesh::ObjMesh(const char* filepath, bool& willClip) {
@@ -49,31 +46,37 @@ ObjMesh::ObjMesh(const char* filepath, bool& willClip) {
 ObjMesh::ObjMesh(const std::vector<std::string>& filepaths) {
     int SOLVER_SIZE = 128;
 
-    Reconstructor::GenerateIcosphere(3, 0.8f, meshVertices, meshIndices);
+    Reconstructor::GenerateIcosphere(4, 0.22f, meshVertices, meshIndices);
 
     std::vector<CameraViewSetup> setups = {
-        {filepaths[0].c_str(), 0.0f, 0.0f},
-        {filepaths[1].c_str(), 90.0f, 0.0f},
-        {filepaths[2].c_str(), 180.0f, 0.0f},
-        {filepaths[3].c_str(), 270.0f, 0.0f},
+        {filepaths[0].c_str(), 90.0f, 0.0f},
+        {filepaths[1].c_str(), 180.0f, 0.0f},
+        {filepaths[2].c_str(), 270.0f, 0.0f},
+        {filepaths[3].c_str(), 0.0f, 0.0f},
         {filepaths[4].c_str(), 0.0f, 90.0f}
     };
 
     std::vector<CameraView> views;
-    for (CameraViewSetup setup : setups) {
+    views.reserve(setups.size());
+
+    for (const CameraViewSetup& setup : setups) {
         CameraView view;
         view.view_proj = Reconstructor::GenerateViewProj(
             setup.azimuth_deg,
-            setup.elevation_deg
+            setup.elevation_deg,
+            2.7f,
+            45.0f,
+            1.0f,
+            false
         );
 
-        view.target_rgba = Reconstructor::LoadImage(
+        view.target_rgba = Reconstructor::LoadTransparentPNG(
             setup.filepath,
             SOLVER_SIZE,
             SOLVER_SIZE
         );
 
-        views.push_back(view);
+        views.push_back(std::move(view));
     }
 
     Reconstructor reconstructor;
@@ -82,8 +85,8 @@ ObjMesh::ObjMesh(const std::vector<std::string>& filepaths) {
     meshVBO.Delete();
     meshEBO.Delete();
 
-    VBO meshVBO(meshVertices);
-    EBO meshEBO(meshIndices);
+    meshVBO = VBO(meshVertices);
+    meshEBO = EBO(meshIndices);
 
     meshVAO.Bind();
 

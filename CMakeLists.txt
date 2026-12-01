@@ -12,6 +12,12 @@ set(ASSET_PATHS
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/text.frag"
     "${CMAKE_CURRENT_SOURCE_DIR}/shaders/text.vert"
     "${CMAKE_CURRENT_SOURCE_DIR}/fonts/default.ttf"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ai/sort_init.comp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ai/sort_step.comp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ai/raster_grad.comp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ai/smoothing.comp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ai/adam_step.comp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/shaders/ai/normals.comp"
 )
 
 set(ASSET_VARS
@@ -22,6 +28,12 @@ set(ASSET_VARS
     "textFrag"
     "textVert"
     "defaultFont"
+    "sortInitComp"
+    "sortStepComp"
+    "rasterGradComp"
+    "smoothingComp"
+    "adamStepComp"
+    "normalsComp"
 )
 
 set(GENERATED_SOURCES "")
@@ -69,6 +81,7 @@ if(${CMAKE_HOST_SYSTEM_NAME} STREQUAL "Linux" AND ${CMAKE_SYSTEM_NAME} STREQUAL 
         button_element.cpp
         stl_loader.cpp
         3mf_loader.cpp
+        stb_impl.cpp
     )
 
     set_target_properties(PAINRenderer PROPERTIES ENABLE_EXPORTS TRUE)
