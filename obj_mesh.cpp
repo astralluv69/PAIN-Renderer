@@ -49,10 +49,10 @@ ObjMesh::ObjMesh(const std::vector<std::string>& filepaths) {
     Reconstructor::GenerateIcosphere(4, 0.22f, meshVertices, meshIndices);
 
     std::vector<CameraViewSetup> setups = {
-        {filepaths[0].c_str(), 90.0f, 0.0f},
-        {filepaths[1].c_str(), 180.0f, 0.0f},
-        {filepaths[2].c_str(), 270.0f, 0.0f},
-        {filepaths[3].c_str(), 0.0f, 0.0f},
+        {filepaths[0].c_str(), 0.0f, 0.0f},
+        {filepaths[1].c_str(), 90.0f, 0.0f},
+        {filepaths[2].c_str(), 180.0f, 0.0f},
+        {filepaths[3].c_str(), 270.0f, 0.0f},
         {filepaths[4].c_str(), 0.0f, 90.0f}
     };
 
@@ -63,19 +63,23 @@ ObjMesh::ObjMesh(const std::vector<std::string>& filepaths) {
         CameraView view;
         view.view_proj = Reconstructor::GenerateViewProj(
             setup.azimuth_deg,
-            setup.elevation_deg,
-            2.7f,
-            45.0f,
-            1.0f,
-            false
+            setup.elevation_deg
         );
-
-        view.target_rgba = Reconstructor::LoadTransparentPNG(
-            setup.filepath,
-            SOLVER_SIZE,
-            SOLVER_SIZE
-        );
-
+        
+        if (setup.elevation_deg > 85.0f) {
+            view.target_rgba = Reconstructor::LoadRendererImage(
+                setup.filepath,
+                SOLVER_SIZE,
+                SOLVER_SIZE,
+                true
+            );
+        } else {
+            view.target_rgba = Reconstructor::LoadRendererImage(
+                setup.filepath,
+                SOLVER_SIZE,
+                SOLVER_SIZE
+            );
+        }
         views.push_back(std::move(view));
     }
 

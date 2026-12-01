@@ -165,12 +165,12 @@ class Reconstructor {
             return proj * view;
         }
 
-        static std::vector<glm::vec4> LoadImage (   
+        static std::vector<glm::vec4> LoadRendererImage (   
             const char* filepath,
             int target_w,
             int target_h,
             bool is_top_view = false,
-            float bg_rejection_threshold = 0.065f
+            float bg_rejection_threshold = 0.03f
         ) {
             int original_w = 0, original_h = 0, channels = 0;
             unsigned char* raw_img = stbi_load(
@@ -276,13 +276,13 @@ class Reconstructor {
                 }
             }
 
-            auto morphPass = [&](bool dilate) {
+            auto morphPass = [&](bool dilate, int pix) {
                 std::vector<float> next_alpha(work_w * work_h, dilate ? 0.0f : 1.0f);
                 for (int y = y_min; y <= y_max; ++y) {
                     for (int x = x_min; x <= x_max; ++x) {
                         float extreme = dilate ? 0.0f : 1.0f;
-                        for (int dy = -4; dy <= 4; ++dy) {
-                            for (int dx = -4; dx <= 4; ++dx) {
+                        for (int dy = -pix; dy <= pix; ++dy) {
+                            for (int dx = -pix; dx <= pix; ++dx) {
                                 int ny = std::clamp(y + dy, y_min, y_max);
                                 int nx = std::clamp(x + dx, x_min, x_max);
                                 float val = img[ny * work_w + nx].a;
@@ -298,8 +298,8 @@ class Reconstructor {
                     }
                 }
             };
-            morphPass(true);
-            morphPass(false); 
+            morphPass(true, 6);
+            morphPass(false, 3); 
 
             std::vector<uint8_t> reachable_bg(work_w * work_h, 0);
             std::vector<int> q;
