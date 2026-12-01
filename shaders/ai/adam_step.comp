@@ -1,0 +1,66 @@
+#version 430 core
+layout(local_size_x=64, local_size_y=1, local_size_z=1) in;
+
+struct Vertex {
+    vec4 pos;
+    vec4 normal;
+    vec4 color;
+};
+
+struct Grad {
+    ivec4 d_pos;
+    ivec4 d_color;
+};
+
+struct AdamMoments {
+    vec4 m_pos;
+    vec4 v_pos;
+    vec4 m_color;
+    vec4 v_color;
+};
+
+layout(std430, binding=0) buffer VertexBuffer {Vertex      verts[];};
+layout(std430, binding=2) buffer GradBuffer   {Grad        grads[];};
+layout(std430, binding=3) buffer AdamBuffer   {AdamMoments adam[]; };
+
+uniform int uNumVerts;
+uniform float uInvViews;
+uniform float uLrPos;
+uniform float uLrColor;
+uniform float uBc1;
+uniform float uBc2;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= uNumVerts) return;
+
+    const float INV_FIXED = 1.0f / 1e6f;
+    vec3 grad_pos = vec3(grads[i].d_pos.xyz) * INV_FIXED * uInvViews;
+    vec3 grad_color = vec3(grads[i].d_color.xyz) * INV_FIXED * uInvViews;
+
+    grads[i].d_pos = ivec4(0.0f);
+    grads[i].d_color = ivec4(0.0f);
+
+    const float b1 = 0.9f;
+    const float b2 = 0.999f;
+    const float eps = 5e-5f;
+
+    adam[i].m_pos.xyz = b1 * adam[i].m_pos.xyz + (1.0 - b1) * grad_pos;
+    adam[i].v_pos.xyz = b2 * adam[i].v_pos.xyz + (1.0 - b2) * (grad_pos * grad_pos);
+    vec3 m_hat = adam[i].m_pos.xyz / uBc1;
+
+    float m_len = length(m_hat);
+    vec3 step_pos = uLrPos * (m_hat / (m_len + 0.05f));
+
+    float max_step = 0.0025f;
+    float step_len = length(step_pos);
+    if (step_len > max_step) step_pos *= (0.01f / step_len);
+    verts[i].pos.xyz -= step_pos;
+
+    float r = length(verts[i].pos.xyz);
+    if (r < 0.05f) verts[i].pos.xyz = (r > 1e-6f) ? (verts[i].pos.xyz / r) : vec3(0.0f, 1.0f, 0.0f) * 0.05f;
+
+    adam[i].m_color.xyz = b1 * adam[i].m_color.xyz + (1.0 - b1) * grad_color;
+    adam[i].v_color.xyz = b2 * adam[i].v_color.xyz + (1.0 - b2) * (grad_color * grad_color);
+    verts[i].color.rgb = clamp(verts[i].color.rgb - uLrColor * (adam[i].m_color.xyz / uBc1) / (sqrt(adam[i].v_color.xyz / uBc2) + eps), 0.0, 1.0);
+}

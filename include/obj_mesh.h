@@ -17,6 +17,7 @@ class ObjMesh {
         std::string fileType;
         std::vector <ObjVertex> meshVertices;
         std::vector <GLuint> meshIndices;
+        bool generatedModel = false;
         
         VAO meshVAO;
         VBO meshVBO = VBO(meshVertices);

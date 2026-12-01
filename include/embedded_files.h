@@ -28,6 +28,24 @@ extern const size_t textVertLen;
 extern const unsigned char defaultFont[];
 extern const size_t defaultFontLen;
 
+extern const unsigned char sortInitComp[];
+extern const size_t sortInitCompLen;
+
+extern const unsigned char sortStepComp[];
+extern const size_t sortStepCompLen;
+
+extern const unsigned char rasterGradComp[];
+extern const size_t rasterGradCompLen;
+
+extern const unsigned char smoothingComp[];
+extern const size_t smoothingCompLen;
+
+extern const unsigned char adamStepComp[];
+extern const size_t adamStepCompLen;
+
+extern const unsigned char normalsComp[];
+extern const size_t normalsCompLen;
+
 #ifdef __cplusplus
 }
 #endif

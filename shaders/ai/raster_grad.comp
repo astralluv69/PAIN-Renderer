@@ -1,0 +1,271 @@
+#version 430 core
+layout (local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+struct Vertex {
+    vec4 pos;
+    vec4 normal;
+    vec4 color;
+};
+
+struct Grad {
+    ivec4 d_pos;
+    ivec4 d_color;
+};
+
+layout(std430, binding = 0) readonly buffer VertexBuffer { Vertex verts[]; };
+layout(std430, binding = 1) readonly buffer IndexBuffer  { uint indices[]; };
+layout(std430, binding = 2) buffer GradBuffer            { Grad   grads[]; };
+layout(std430, binding = 4) readonly buffer SortedFacesBuffer {uint sortedFaces[];};
+
+uniform sampler2DArray uTargetViews;
+uniform mat4 uViewProj[16];
+uniform int uNumFaces;
+uniform int uWidth;
+uniform int uHeight;
+uniform float uSigma;
+uniform int uSortSize;
+
+float EdgeCross(vec2 a, vec2 b, vec2 p) {
+    return (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
+}
+
+float Sigmoid(float x) {
+    return 1.0f / (1.0f + exp(-clamp(x, -20.0f, 20.0f)));
+}
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    int v = int(gl_GlobalInvocationID.z);
+    if (x >= uWidth || y >= uHeight) return;
+
+    vec2 p = vec2(float(x) + 0.5f, float(y) + 0.5f);
+    mat4 view_proj = uViewProj[v];
+    float denom = uSigma * float(uWidth);
+
+    vec4 pred_rgba = vec4(0.0f);
+    float T = 1.0f;
+
+    for (int f = 0; f < uNumFaces; ++f) {
+        uint face = sortedFaces[v * uSortSize + f];
+
+        uint idx0 = indices[face * 3 + 0];
+        uint idx1 = indices[face * 3 + 1];
+        uint idx2 = indices[face * 3 + 2];
+
+        vec4 clip0 = view_proj * vec4(verts[idx0].pos.xyz, 1.0f);
+        vec4 clip1 = view_proj * vec4(verts[idx1].pos.xyz, 1.0f);
+        vec4 clip2 = view_proj * vec4(verts[idx2].pos.xyz, 1.0f);
+
+        vec2 screenPos0 = ((clip0.xy / clip0.w) * 0.5f + 0.5f) * vec2(uWidth, uHeight);
+        vec2 screenPos1 = ((clip1.xy / clip1.w) * 0.5f + 0.5f) * vec2(uWidth, uHeight);
+        vec2 screenPos2 = ((clip2.xy / clip2.w) * 0.5f + 0.5f) * vec2(uWidth, uHeight);
+
+        float pad = max(3.0f, denom * 6.0f);
+        vec2 boxMin = min(min(screenPos0, screenPos1), screenPos2) - pad;
+        vec2 boxMax = max(max(screenPos0, screenPos1), screenPos2) + pad;
+        if (p.x < boxMin.x || p.x > boxMax.x || p.y < boxMin.y || p.y > boxMax.y) continue;
+
+        float area = EdgeCross(screenPos0, screenPos1, screenPos2);
+        if (area <= 1e-5f) continue;
+
+        float edge0 = EdgeCross(screenPos1, screenPos2, p);
+        float edge1 = EdgeCross(screenPos2, screenPos0, p);
+        float edge2 = EdgeCross(screenPos0, screenPos1, p);
+
+        float len0 = max(length(screenPos2 - screenPos1), 1.0f);
+        float len1 = max(length(screenPos0 - screenPos2), 1.0f);
+        float len2 = max(length(screenPos1 - screenPos0), 1.0f);
+
+        float dist0 = edge0 / len0;
+        float dist1 = edge1 / len1;
+        float dist2 = edge2 / len2;
+
+        float sig0 = Sigmoid(dist0 / denom);
+        float sig1 = Sigmoid(dist1 / denom);
+        float sig2 = Sigmoid(dist2 / denom);
+        float alpha = sig0 * sig1 * sig2;
+        if (alpha < 1e-5f) continue;
+
+        float inv_area = 1.0f / area;
+        float weight0 = clamp(edge0 * inv_area, 0.0f, 1.0f);
+        float weight1 = clamp(edge1 * inv_area, 0.0f, 1.0f);
+        float weight2 = max(0.0f, 1.0f - weight0 - weight1);
+
+        vec3 tri_rgb = weight0 * verts[idx0].color.rgb + weight1 * verts[idx1].color.rgb + weight2 * verts[idx2].color.rgb;
+        float weight = T * alpha;
+        pred_rgba += vec4(tri_rgb * weight, weight);
+        T *= (1.0f - alpha);
+
+        if (T < 0.01f) break;
+    }
+
+    vec4 target_rgba = texelFetch(uTargetViews, ivec3(x, y, v), 0);
+    //vec3 diff_rgb = pred_rgba.rgb - target_rgba.rgb;
+    float diff_a = pred_rgba.a - target_rgba.a;
+    vec4 dL_dpix = vec4(0.0f, 0.0f, 0.0f, 2.0f * diff_a);
+
+    T = 1.0f;
+    const float FIXED_SCALE = 1e6f;
+    vec4 accum_rgba = vec4(0.0f);
+
+    for (int f = 0; f < uNumFaces; ++f) {
+        uint face = sortedFaces[v * uSortSize + f];
+
+        uint idx0 = indices[face * 3 + 0];
+        uint idx1 = indices[face * 3 + 1];
+        uint idx2 = indices[face * 3 + 2];
+
+        vec4 clip0 = view_proj * vec4(verts[idx0].pos.xyz, 1.0f);
+        vec4 clip1 = view_proj * vec4(verts[idx1].pos.xyz, 1.0f);
+        vec4 clip2 = view_proj * vec4(verts[idx2].pos.xyz, 1.0f);
+
+        float inverseClipW0 = 1.0f / (clip0.w + 1e-6f);
+        float inverseClipW1 = 1.0f / (clip1.w + 1e-6f);
+        float inverseClipW2 = 1.0f / (clip2.w + 1e-6f);
+
+        vec2 screenPos0 = ((clip0.xy * inverseClipW0) * 0.5f + 0.5f) * vec2(uWidth, uHeight);
+        vec2 screenPos1 = ((clip1.xy * inverseClipW1) * 0.5f + 0.5f) * vec2(uWidth, uHeight);
+        vec2 screenPos2 = ((clip2.xy * inverseClipW2) * 0.5f + 0.5f) * vec2(uWidth, uHeight);
+
+        float pad = max(3.0f, denom * 6.0f);
+        vec2 boxMin = min(min(screenPos0, screenPos1), screenPos2) - pad;
+        vec2 boxMax = max(max(screenPos0, screenPos1), screenPos2) + pad;
+        if (p.x < boxMin.x || p.x > boxMax.x || p.y < boxMin.y || p.y > boxMax.y) continue;
+
+        float area = EdgeCross(screenPos0, screenPos1, screenPos2);
+        if (area <= 1e-5f) continue;
+
+        float edge0 = EdgeCross(screenPos1, screenPos2, p);
+        float edge1 = EdgeCross(screenPos2, screenPos0, p);
+        float edge2 = EdgeCross(screenPos0, screenPos1, p);
+
+        vec2 edgeVec0 = screenPos2 - screenPos1;
+        vec2 edgeVec1 = screenPos0 - screenPos2;
+        vec2 edgeVec2 = screenPos1 - screenPos0;
+
+        float rawLength0 = length(edgeVec0);
+        float rawLength1 = length(edgeVec1);
+        float rawLength2 = length(edgeVec2);
+
+        float len0 = max(rawLength0, 1.0f);
+        float len1 = max(rawLength1, 1.0f);
+        float len2 = max(rawLength2, 1.0f);
+
+        float dist0 = edge0 / len0;
+        float dist1 = edge1 / len1;
+        float dist2 = edge2 / len2;
+
+        float sig0 = Sigmoid(dist0 / denom);
+        float sig1 = Sigmoid(dist1 / denom);
+        float sig2 = Sigmoid(dist2 / denom);
+        float alpha = sig0 * sig1 * sig2;
+        if (alpha < 1e-5f) continue;
+
+        float inv_area = 1.0f / area;
+        float weight0 = clamp(edge0 * inv_area, 0.0f, 1.0f);
+        float weight1 = clamp(edge1 * inv_area, 0.0f, 1.0f);
+        float weight2 = max(0.0f, 1.0f - weight0 - weight1);
+
+        vec3 tri_rgb = weight0 * verts[idx0].color.rgb + weight1 * verts[idx1].color.rgb + weight2 * verts[idx2].color.rgb;
+        float weight = T * alpha;
+        vec4 contrib = vec4(tri_rgb * weight, weight);
+
+        vec4 remain_rgba = max(vec4(0.0f), pred_rgba - accum_rgba - contrib);
+        float inv_one_minus_alpha = 1.0f / max(1.0f - alpha, 1e-4f);
+
+        vec3 dRGB_dalpha = T * tri_rgb - remain_rgba.rgb * inv_one_minus_alpha;
+        float dA_dalpha = T - remain_rgba.a * inv_one_minus_alpha;
+
+        float dL_dalpha = dot(dL_dpix.rgb, dRGB_dalpha) + dL_dpix.a * dA_dalpha;
+
+        accum_rgba += contrib;
+        T *= (1.0f - alpha);
+
+        vec3 grad_color0 = dL_dpix.rgb * (weight * weight0) * FIXED_SCALE;
+        vec3 grad_color1 = dL_dpix.rgb * (weight * weight1) * FIXED_SCALE;
+        vec3 grad_color2 = dL_dpix.rgb * (weight * weight2) * FIXED_SCALE;
+
+        atomicAdd(grads[idx0].d_color.x, int(round(grad_color0.x)));
+        atomicAdd(grads[idx0].d_color.y, int(round(grad_color0.y)));
+        atomicAdd(grads[idx0].d_color.z, int(round(grad_color0.z)));
+
+        atomicAdd(grads[idx1].d_color.x, int(round(grad_color1.x)));
+        atomicAdd(grads[idx1].d_color.y, int(round(grad_color1.y)));
+        atomicAdd(grads[idx1].d_color.z, int(round(grad_color1.z)));
+
+        atomicAdd(grads[idx2].d_color.x, int(round(grad_color2.x)));
+        atomicAdd(grads[idx2].d_color.y, int(round(grad_color2.y)));
+        atomicAdd(grads[idx2].d_color.z, int(round(grad_color2.z)));
+
+        
+
+        float scale = dL_dalpha / denom;
+        float ddist0 = (scale * alpha * (1.0f - sig0));
+        float ddist1 = (scale * alpha * (1.0f - sig1));
+        float ddist2 = (scale * alpha * (1.0f - sig2));
+
+        float dedge0 = ddist0 / len0;
+        float dedge1 = ddist1 / len1;
+        float dedge2 = ddist2 / len2;
+
+        vec2 grad_screen0 = dedge1 * vec2(p.y - screenPos2.y, screenPos2.x - p.x) + dedge2 * vec2(screenPos1.y - p.y, p.x - screenPos1.x);
+        vec2 grad_screen1 = dedge2 * vec2(p.y - screenPos0.y, screenPos0.x - p.x) + dedge0 * vec2(screenPos2.y - p.y, p.x - screenPos2.x);
+        vec2 grad_screen2 = dedge0 * vec2(p.y - screenPos1.y, screenPos1.x - p.x) + dedge1 * vec2(screenPos0.y - p.y, p.x - screenPos0.x);
+
+        vec2 quotient0 = (rawLength0 > 1.0f) ? (ddist0 * edge0 / (len0 * len0 * len0)) * edgeVec0 : vec2(0.0f);
+        vec2 quotient1 = (rawLength1 > 1.0f) ? (ddist1 * edge1 / (len1 * len1 * len1)) * edgeVec1 : vec2(0.0f);
+        vec2 quotient2 = (rawLength2 > 1.0f) ? (ddist2 * edge2 / (len2 * len2 * len2)) * edgeVec2 : vec2(0.0f);
+
+        grad_screen0 += (quotient2 - quotient1);
+        grad_screen1 += (quotient0 - quotient2);
+        grad_screen2 += (quotient1 - quotient0);
+
+        const float W_GRAD_WEIGHT = 0.0;
+        mat4 trans_view_proj = transpose(view_proj);
+
+        vec2 ndc0 = clip0.xy * inverseClipW0;
+        vec2 grad_ndc0 = grad_screen0 * vec2(2.0f / float(uWidth), 2.0f / float(uHeight));
+        vec4 grad_clip0 = vec4(
+            grad_ndc0.x * inverseClipW0,
+            grad_ndc0.y * inverseClipW0,
+            0.0f,
+            -W_GRAD_WEIGHT * dot(grad_ndc0, ndc0) * inverseClipW0
+        );
+        vec3 grad_world0 = (trans_view_proj * grad_clip0).xyz * FIXED_SCALE;
+
+        vec2 ndc1 = clip1.xy * inverseClipW1;
+        vec2 grad_ndc1 = grad_screen1 * vec2(2.0f / float(uWidth), 2.0f / float(uHeight));
+        vec4 grad_clip1 = vec4(
+            grad_ndc1.x * inverseClipW1,
+            grad_ndc1.y * inverseClipW1,
+            0.0f,
+            -W_GRAD_WEIGHT * dot(grad_ndc1, ndc1) * inverseClipW1
+        );
+        vec3 grad_world1 = (trans_view_proj * grad_clip1).xyz * FIXED_SCALE;
+
+        vec2 ndc2 = clip2.xy * inverseClipW2;
+        vec2 grad_ndc2 = grad_screen2 * vec2(2.0f / float(uWidth), 2.0f / float(uHeight));
+        vec4 grad_clip2 = vec4(
+            grad_ndc2.x * inverseClipW2,
+            grad_ndc2.y * inverseClipW2,
+            0.0f,
+            -W_GRAD_WEIGHT * dot(grad_ndc2, ndc2) * inverseClipW2
+        );
+        vec3 grad_world2 = (trans_view_proj * grad_clip2).xyz * FIXED_SCALE;
+
+        atomicAdd(grads[idx0].d_pos.x, int(round(grad_world0.x)));
+        atomicAdd(grads[idx0].d_pos.y, int(round(grad_world0.y)));
+        atomicAdd(grads[idx0].d_pos.z, int(round(grad_world0.z)));
+
+        atomicAdd(grads[idx1].d_pos.x, int(round(grad_world1.x)));
+        atomicAdd(grads[idx1].d_pos.y, int(round(grad_world1.y)));
+        atomicAdd(grads[idx1].d_pos.z, int(round(grad_world1.z)));
+
+        atomicAdd(grads[idx2].d_pos.x, int(round(grad_world2.x)));
+        atomicAdd(grads[idx2].d_pos.y, int(round(grad_world2.y)));
+        atomicAdd(grads[idx2].d_pos.z, int(round(grad_world2.z)));
+
+        if (T < 0.01f) break; 
+    }
+}
